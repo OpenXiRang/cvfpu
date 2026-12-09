@@ -1,0 +1,182 @@
+package Cvfpu(
+  CvfpuCfg(..),
+  CvfpuIfc(..),
+  mkCvfpu
+) where
+
+import qualified Vector
+import qualified List
+import ConfigReg
+import RegIf
+import CvfpuRegs
+
+struct CvfpuCfg =
+  fp16 :: Bool
+
+interface (CvfpuIfc :: # -> # -> # -> *) aw dw lanes =
+  regs :: RegIf aw dw
+  irq  :: Bool {-# always_ready #-}
+
+mkCvfpuPair :: (IsModule m c, Bits a sa) => a -> m (Reg a, Reg a)
+mkCvfpuPair v = do
+  arr :: Array (Reg a) <- mkCReg 2 v
+  return (primSelectFn noPosition arr 0, primSelectFn noPosition arr 1)
+
+isNaN32 :: Bit 32 -> Bool
+isNaN32 x = (x[30:23] == 0xFF) && (x[22:0] /= 0)
+
+isInf32 :: Bit 32 -> Bool
+isInf32 x = (x[30:23] == 0xFF) && (x[22:0] == 0)
+
+isZero32 :: Bit 32 -> Bool
+isZero32 x = x[30:0] == 0
+
+mant32 :: Bit 32 -> Bit 28
+mant32 x =
+  if x[30:23] == 0 then 0
+  else (0 :: Bit 4) ++ (1 :: Bit 1) ++ x[22:0]
+
+clz28 :: Bit 28 -> Bit 5
+clz28 m =
+  List.foldl (\ acc idx -> if m[idx:idx] == 1 then fromInteger (27 - idx) else acc) 28 (List.upto 0 27)
+
+normAndPack :: Bit 1 -> Int 10 -> Bit 28 -> Bool -> (Bit 32, Bit 5)
+normAndPack s expIn mIn nxPrev =
+  if mIn == 0 then (s ++ (0 :: Bit 31), if nxPrev then 1 else 0)
+  else
+    let topSh :: Bit 5 = clz28 mIn
+        top10 :: Bit 10 = zeroExtend topSh
+        shUp  :: Int 10 = unpack top10 - 4
+        mNorm :: Bit 28 =
+          if shUp < 0 then mIn >> 1
+          else mIn << (pack shUp)
+        expNew :: Int 10 =
+          if shUp < 0 then expIn + 1
+          else expIn - shUp
+        stickyDrop :: Bool = (shUp < 0) && (mIn[0:0] == 1)
+        nx :: Bool = nxPrev || stickyDrop
+    in if expNew >= 255 then (s ++ (0xFF :: Bit 8) ++ (0 :: Bit 23), 0x05)
+       else if expNew <= 0 then (s ++ (0 :: Bit 31), if nx then 0x03 else 0)
+       else
+         let exp8 :: Bit 8 = truncate (pack expNew)
+         in (s ++ exp8 ++ mNorm[22:0], if nx then 1 else 0)
+
+fpAdd32 :: Bit 32 -> Bit 32 -> (Bit 32, Bit 5)
+fpAdd32 a b =
+  if isNaN32 a || isNaN32 b then (0x7FC00000, 0x10)
+  else if isInf32 a && isInf32 b && (a[31:31] /= b[31:31]) then (0x7FC00000, 0x10)
+  else if isInf32 a then (a, 0)
+  else if isInf32 b then (b, 0)
+  else if isZero32 a then (b, 0)
+  else if isZero32 b then (a, 0)
+  else
+    let aBig :: Bool = a[30:0] >= b[30:0]
+        hi   :: Bit 32 = if aBig then a else b
+        lo   :: Bit 32 = if aBig then b else a
+        sh   :: Bit 8  = hi[30:23] - lo[30:23]
+        mHi  :: Bit 28 = mant32 hi
+        mLo  :: Bit 28 = if sh >= 28 then 0 else (mant32 lo) >> sh
+        sameSign :: Bool = hi[31:31] == lo[31:31]
+        mSum :: Bit 28 = if sameSign then mHi + mLo else mHi - mLo
+        expBase :: Int 10 = zeroExtend (unpack hi[30:23])
+    in normAndPack hi[31:31] expBase mSum False
+
+fpMul32 :: Bit 2 -> Bit 32 -> Bit 32 -> (Bit 32, Bit 5)
+fpMul32 rm a b =
+  if isNaN32 a || isNaN32 b then (0x7FC00000, 0x10)
+  else if (isInf32 a && isZero32 b) || (isZero32 a && isInf32 b) then (0x7FC00000, 0x10)
+  else
+    let sr :: Bit 1 = a[31:31] ^ b[31:31]
+    in if isInf32 a || isInf32 b then (sr ++ (0xFF :: Bit 8) ++ (0 :: Bit 23), 0)
+       else if isZero32 a || isZero32 b then (sr ++ (0 :: Bit 31), 0)
+       else
+         let ma   :: Bit 48 = zeroExtend ((1 :: Bit 1) ++ a[22:0])
+             mb   :: Bit 48 = zeroExtend ((1 :: Bit 1) ++ b[22:0])
+             prod :: Bit 48 = ma * mb
+             ovf  :: Bool = prod[47:47] == 1
+             mantTop :: Bit 24 = if ovf then prod[47:24] else prod[46:23]
+             roundBit :: Bool = if ovf then prod[23:23] == 1 else prod[22:22] == 1
+             stickyBits :: Bool = if ovf then (prod[22:0] /= 0) else (prod[21:0] /= 0)
+             lsb :: Bool = mantTop[0:0] == 1
+             anyRem :: Bool = roundBit || stickyBits
+             roundUp :: Bool =
+               if rm == 0 then roundBit && (stickyBits || lsb)
+               else if rm == 2 then (sr == 1) && anyRem
+               else if rm == 3 then (sr == 0) && anyRem
+               else False
+             mantR :: Bit 28 = zeroExtend mantTop + (if roundUp then 1 else 0)
+             expSum :: Int 10 = zeroExtend (unpack a[30:23]) + zeroExtend (unpack b[30:23]) - 127 + (if ovf then 1 else 0)
+         in normAndPack sr expSum mantR anyRem
+
+fp16To32 :: Bit 16 -> (Bit 32, Bit 5)
+fp16To32 h =
+  let s :: Bit 1 = h[15:15]
+      e :: Bit 5 = h[14:10]
+      f :: Bit 10 = h[9:0]
+  in if e == 0x1F then
+       if f == 0 then (s ++ (0xFF :: Bit 8) ++ (0 :: Bit 23), 0)
+       else (0x7FC00000, 0x10)
+     else if e == 0 && f == 0 then (s ++ (0 :: Bit 31), 0)
+     else
+       let e32 :: Bit 8 = zeroExtend e + 112
+       in (s ++ e32 ++ f ++ (0 :: Bit 13), 0)
+
+mkCvfpu :: (IsModule m c, Mul (TDiv dw 8) 8 dw, Add _a 8 aw, Add _w0 32 dw) =>
+           CvfpuCfg -> m (CvfpuIfc aw dw lanes)
+mkCvfpu cfg =
+  module
+    r :: CvfpuRegsIfc aw dw <- liftModule mkCvfpuRegs
+
+    let nLanes :: Integer = valueOf lanes
+        nl16   :: Bit 16 = fromInteger nLanes
+
+    resR   :: Reg (Bit 32) <- mkConfigReg 0
+    flagsR :: Reg (Bit 5)  <- mkConfigReg 0
+    doneR  :: Reg Bool     <- mkConfigReg False
+    (cmdP0, cmdP1) <- mkCvfpuPair False
+
+    let rf :: RegIf aw dw =
+          interface RegIf
+            access req = do
+              let a :: Bit 8 = truncate req.addr
+              if req.write && r.ctrl[0:0] == 1 then action
+                let v :: Bit 32 = truncate req.wdata
+                if a == 0x14 && v[0:0] == 1 then cmdP1 := True else noAction
+              else noAction
+              r.regs.access req
+
+    rules
+      {-# ASSERT fire when enabled #-}
+      {-# ASSERT no implicit conditions #-}
+      "drive_regs": when True ==> action
+        r.arch_id_in 0x06000080
+        r.cap_in ((0 :: Bit 15) ++ pack cfg.fp16 ++ nl16)
+        r.version_in 0x00010000
+        r.result_in resR
+        r.fflags_in (zeroExtend flagsR)
+        r.sts_in ((0 :: Bit 31) ++ pack doneR)
+
+      "step_fpu": when True ==> action
+        if cmdP0 then action
+          cmdP0 := False
+          let opa :: Bit 32 = r.opa
+              opb :: Bit 32 = r.opb
+              op  :: Bit 32 = r.op
+              out :: (Bit 32, Bit 5) =
+                if op == 0 then fpAdd32 opa opb
+                else if op == 1 then fpMul32 r.rmode[1:0] opa opb
+                else if op == 2 then
+                  if isNaN32 opa || isNaN32 opb then (0x7FC00000, 0x10)
+                  else (if opa[31:31] /= opb[31:31] then (if opa[31:31] == 1 then (1, 0) else (0, 0))
+                        else if opa[30:0] < opb[30:0] then (1, 0) else (0, 0))
+                else if cfg.fp16 && op == 3 then fp16To32 opa[15:0]
+                else (0, 0x10)
+              (resV, flgV) = out
+          resR   := resV
+          flagsR := flagsR | flgV
+          doneR  := True
+        else noAction
+
+    interface
+      regs = rf
+      irq  = doneR && (r.ctrl[1:1] == 1)

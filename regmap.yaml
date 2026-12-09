@@ -1,0 +1,53 @@
+ip: cvfpu
+contract: { aw: 8, dw: 32 }
+base: 0x10040000
+size: 0x100
+regs:
+  - name: ctrl
+    offset: 0x00
+    desc: Control ([0] enable, [1] irq_en)
+    fields: [{ name: val, width: 32, sw: rw, hw: r, reset: 1 }]
+  - name: op
+    offset: 0x04
+    desc: Operation (0=add, 1=mul, 2=min/cmp, 3=fp16_to_fp32)
+    fields: [{ name: val, width: 32, sw: rw, hw: r, reset: 0 }]
+  - name: opa
+    offset: 0x08
+    desc: Operand A (IEEE-754 binary32 or low 16 bits binary16)
+    fields: [{ name: val, width: 32, sw: rw, hw: r, reset: 0 }]
+  - name: opb
+    offset: 0x0C
+    desc: Operand B (IEEE-754 binary32)
+    fields: [{ name: val, width: 32, sw: rw, hw: r, reset: 0 }]
+  - name: rmode
+    offset: 0x10
+    desc: Rounding mode (0=RNE)
+    fields: [{ name: val, width: 32, sw: rw, hw: r, reset: 0 }]
+  - name: cmd
+    offset: 0x14
+    desc: Write bit 0 to execute FPU operation
+    fields: [{ name: val, width: 32, sw: w, hw: na, swmod: true, wrdata: true, reset: 0 }]
+  - name: result
+    offset: 0x18
+    desc: Computed IEEE-754 binary32 result
+    fields: [{ name: val, width: 32, sw: r, hw: w, volatile: true }]
+  - name: fflags
+    offset: 0x1C
+    desc: IEEE flags ([4] NV, [3] DZ, [2] OF, [1] UF, [0] NX)
+    fields: [{ name: val, width: 32, sw: r, hw: w, volatile: true }]
+  - name: sts
+    offset: 0x20
+    desc: Status ([0] done, [1] busy)
+    fields: [{ name: val, width: 32, sw: r, hw: w, volatile: true }]
+  - name: arch_id
+    offset: 0xF4
+    desc: Architecture identifier
+    fields: [{ name: val, width: 32, sw: r, hw: w, volatile: true }]
+  - name: cap
+    offset: 0xF8
+    desc: Hardware capability mask
+    fields: [{ name: val, width: 32, sw: r, hw: w, volatile: true }]
+  - name: version
+    offset: 0xFC
+    desc: IP version identifier
+    fields: [{ name: val, width: 32, sw: r, hw: w, volatile: true }]
